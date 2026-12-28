@@ -1574,6 +1574,9 @@
     </div>
   </main>
 
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
   <script>
     const QR_STORAGE_KEY = 'wish_wall_custom_qr_v1';
     const TEMPLATE_STORAGE_KEY = 'wish_wall_text_template_v1';
@@ -1595,6 +1598,13 @@
     const DEFAULT_FONT = "'Plus Jakarta Sans', 'Inter', system-ui, sans-serif";
     const DEFAULT_CUSTOM_FRAME_NAME = 'Custom Frame';
     const MOBILE_BREAKPOINT = 768;
+    const FIREBASE_ROOM_ID = 'new-year-2027';
+    const FIREBASE_CONFIG = {
+      apiKey: 'AIzaSyCua69Wneh4gjZeA23tNZ2hMZkGOyMNxCE',
+      authDomain: 'paradigm-event-wish-wall.firebaseapp.com',
+      projectId: 'paradigm-event-wish-wall',
+      appId: '1:75957115687:web:2bfdab39ed836e72952702'
+    };
 
     const DEFAULT_FRAMES = [
       { id: 'shape-pink-gradient', label: 'Pink Gradient' },
@@ -2087,6 +2097,85 @@
     }
     function broadcastQRSync() {
       if (appState.broadcast) appState.broadcast.postMessage({ type: 'SYNC_QR', qrConfig: appState.qrConfig });
+    }
+
+    function setSyncBadge(text, isError = false) {
+      const badge = document.getElementById('sync-badge');
+      if (!badge) return;
+      badge.textContent = text;
+      badge.classList.toggle('bg-rose-500/20', isError);
+      badge.classList.toggle('text-rose-300', isError);
+      badge.classList.toggle('border-rose-400/30', isError);
+      badge.classList.toggle('bg-emerald-500/20', !isError);
+      badge.classList.toggle('text-emerald-300', !isError);
+      badge.classList.toggle('border-emerald-400/30', !isError);
+    }
+
+    function reportCloudSyncError(error, message = 'Cloud sync failed. Wishes may not appear on other devices.') {
+      console.error('Wish wall cloud sync error:', error);
+      setSyncBadge('Sync Error', true);
+      showToast(message, 'error');
+    }
+
+    async function saveWishToCloud(wish) {
+      if (!appState.firebaseReady || !appState.fsOps) {
+        throw new Error('Firebase is not connected.');
+      }
+      await appState.fsOps.wishes.doc(wish.id).set(wish);
+    }
+
+    async function deleteWishFromCloud(id) {
+      if (!appState.firebaseReady || !appState.fsOps) return;
+      try {
+        await appState.fsOps.wishes.doc(id).delete();
+      } catch (error) {
+        reportCloudSyncError(error);
+      }
+    }
+
+    async function clearCloudWishes() {
+      if (!appState.firebaseReady || !appState.fsOps) return false;
+      const snapshot = await appState.fsOps.wishes.get();
+      for (let offset = 0; offset < snapshot.docs.length; offset += 500) {
+        const batch = appState.db.batch();
+        snapshot.docs.slice(offset, offset + 500).forEach(doc => batch.delete(doc.ref));
+        await batch.commit();
+      }
+      return true;
+    }
+
+    async function initializeCloudSync() {
+      try {
+        if (!window.firebase?.auth || !window.firebase?.firestore) {
+          throw new Error('Firebase SDK failed to load.');
+        }
+        const firebaseApp = window.firebase.apps.find(app => app.options.projectId === FIREBASE_CONFIG.projectId)
+          || window.firebase.initializeApp(FIREBASE_CONFIG);
+        appState.auth = window.firebase.auth(firebaseApp);
+        if (!appState.auth.currentUser) await appState.auth.signInAnonymously();
+
+        appState.db = window.firebase.firestore(firebaseApp);
+        appState.fsOps = {
+          wishes: appState.db.collection('rooms').doc(FIREBASE_ROOM_ID).collection('wishes')
+        };
+        appState.firebaseReady = true;
+        setSyncBadge('Cloud Sync');
+        appState.fsOps.wishes
+          .orderBy('createdAt', 'desc')
+          .limit(3000)
+          .onSnapshot(snapshot => {
+            appState.wishes = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+            onWishesUpdated();
+          }, error => {
+            appState.firebaseReady = false;
+            reportCloudSyncError(error, 'Cloud sync disconnected. Check Firebase auth and Firestore rules.');
+            initLocalFallback();
+          });
+      } catch (error) {
+        appState.firebaseReady = false;
+        reportCloudSyncError(error, 'Cloud sync is unavailable. This device is in local-only mode.');
+        initLocalFallback();
+      }
     }
 
     function loadSavedTemplates() {
@@ -2907,7 +2996,8 @@
       appState.wishes = appState.wishes.filter(w => w.id !== id);
       updateWishCountBadge();
       if (appState.settingsOpen) renderManageList();
-      if (!appState.firebaseReady || !appState.user || !appState.fsOps) broadcastLocalSync();
+      if (appState.firebaseReady) void deleteWishFromCloud(id);
+      else broadcastLocalSync();
     }
 
     function tickLanes(now) {
@@ -3267,13 +3357,19 @@
       onWishesUpdated();
       authorInput.value = '';
       window.updateLivePreview();
-      showToast('Your wish is now live on the wall! ✨', 'success');
+      try {
+        await saveWishToCloud(newWish);
+        showToast('Your wish is now live on the wall! ✨', 'success');
+      } catch (error) {
+        reportCloudSyncError(error, 'Wish saved on this device only; it could not reach the PC screen.');
+      }
     };
 
     window.deleteSingleWish = function (id) {
       appState.wishes = appState.wishes.filter(w => w.id !== id);
       broadcastLocalSync();
       onWishesUpdated();
+      void deleteWishFromCloud(id);
     };
 
     window.seedSampleWishes = function (forceToast = false) {
@@ -3287,12 +3383,16 @@
       appState.wishes = [];
       broadcastLocalSync();
       onWishesUpdated();
-      showToast('All wishes cleared', 'info');
+      clearCloudWishes()
+        .then(synced => showToast(
+          synced ? 'All wishes cleared' : 'Local wishes cleared; the shared wall could not be cleared.',
+          synced ? 'info' : 'error'
+        ))
+        .catch(error => reportCloudSyncError(error, 'Could not clear wishes from the shared wall.'));
     };
 
     function initLocalFallback() {
-      const badge = document.getElementById('sync-badge');
-      if (badge) badge.textContent = 'Local Sync';
+      setSyncBadge('Local Only', true);
       appState.wishes = [...SAMPLE_WISHES];
       onWishesUpdated();
     }
@@ -3309,7 +3409,7 @@
       renderQRCode();
       applyAutoRoute();
       window.updateLivePreview();
-      initLocalFallback();
+      void initializeCloudSync();
     });
   </script>
 </body>
