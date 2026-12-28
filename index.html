@@ -19,6 +19,11 @@
   <!-- QRCode.js CDN for dynamic QR generation -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 
+  <!-- Firebase provides shared wish storage across phones and computers -->
+  <script defer src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script defer src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script defer src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
+
   <!-- Lucide Icons for crisp UI icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
 
@@ -1592,6 +1597,12 @@
     const ITINERARY_STORAGE_KEY = 'wish_wall_itinerary_image_v1';
     const MENU_BG_STORAGE_KEY = 'wish_wall_menu_bg_image_v1';
     const DEFAULT_TEMPLATE = '{wish}';
+    const FIREBASE_CONFIG = {
+      apiKey: 'AIzaSyCua69Wneh4gjZeA23tNZ2hMZkGOyMNxCE',
+      authDomain: 'paradigm-event-wish-wall.firebaseapp.com',
+      projectId: 'paradigm-event-wish-wall',
+      appId: '1:75957115687:web:2bfdab39ed836e72952702'
+    };
     const DEFAULT_FONT = "'Plus Jakarta Sans', 'Inter', system-ui, sans-serif";
     const DEFAULT_CUSTOM_FRAME_NAME = 'Custom Frame';
     const MOBILE_BREAKPOINT = 768;
@@ -1673,6 +1684,8 @@
       manualViewOverride: false,
       currentView: 'wall',
       firebaseReady: false,
+      firebaseSyncPromise: null,
+      wishesRef: null,
       db: null,
       auth: null,
       user: null,
@@ -3250,6 +3263,53 @@
       if (appState.settingsOpen) renderManageList();
     }
 
+    function isFirebaseConfigured() {
+      return Boolean(FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.authDomain && FIREBASE_CONFIG.projectId && FIREBASE_CONFIG.appId);
+    }
+
+    async function initFirebaseSync() {
+      if (!isFirebaseConfigured()) return false;
+      const badge = document.getElementById('sync-badge');
+      if (badge) badge.textContent = 'Connecting';
+
+      try {
+        if (typeof firebase === 'undefined') throw new Error('Firebase SDK failed to load');
+        if (!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
+        appState.auth = firebase.auth();
+        const credential = await appState.auth.signInAnonymously();
+        appState.user = credential.user;
+        appState.db = firebase.firestore();
+        appState.wishesRef = appState.db.collection('wish-wall').doc(appState.appId).collection('wishes');
+        appState.firebaseReady = true;
+
+        appState.wishesRef.orderBy('createdAt', 'asc').onSnapshot(snapshot => {
+          snapshot.docChanges().forEach(change => {
+            const id = change.doc.id;
+            if (change.type === 'added') {
+              if (!appState.wishes.some(wish => wish.id === id)) {
+                appState.wishes.push({ ...change.doc.data(), id });
+              }
+            } else if (change.type === 'removed') {
+              appState.wishes = appState.wishes.filter(wish => wish.id !== id);
+            }
+          });
+          if (badge) badge.textContent = 'Cloud Sync';
+          onWishesUpdated();
+        }, error => {
+          console.error('Wish sync listener failed:', error);
+          if (badge) badge.textContent = 'Sync Error';
+          showToast('Could not receive wishes from the cloud. Check Firebase settings.', 'error');
+        });
+        return true;
+      } catch (error) {
+        console.error('Firebase setup failed:', error);
+        appState.firebaseReady = false;
+        if (badge) badge.textContent = 'Sync Error';
+        showToast('Cloud sync could not start. Check Firebase settings and anonymous sign-in.', 'error');
+        return false;
+      }
+    }
+
     window.submitWish = async function (event) {
       event.preventDefault();
       const authorInput = document.getElementById('wish-author-input');
@@ -3263,11 +3323,27 @@
         createdAt: Date.now()
       };
       appState.wishes.unshift(newWish);
-      broadcastLocalSync();
       onWishesUpdated();
       authorInput.value = '';
       window.updateLivePreview();
-      showToast('Your wish is now live on the wall! ✨', 'success');
+
+      if (isFirebaseConfigured()) {
+        const ready = await appState.firebaseSyncPromise;
+        if (!ready || !appState.wishesRef) {
+          showToast('Your wish is only visible on this device because cloud sync is unavailable.', 'error');
+          return;
+        }
+        try {
+          await appState.wishesRef.doc(newWish.id).set(newWish);
+          showToast('Your wish is now live on the wall! ✨', 'success');
+        } catch (error) {
+          console.error('Wish could not be saved to the cloud:', error);
+          showToast('Your wish is only visible on this device; cloud save failed.', 'error');
+        }
+      } else {
+        broadcastLocalSync();
+        showToast('Wish shown on this device only. Configure Firebase to share it with the PC.', 'info');
+      }
     };
 
     window.deleteSingleWish = function (id) {
@@ -3310,6 +3386,7 @@
       applyAutoRoute();
       window.updateLivePreview();
       initLocalFallback();
+      appState.firebaseSyncPromise = initFirebaseSync();
     });
   </script>
 </body>
